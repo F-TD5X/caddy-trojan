@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -113,8 +114,9 @@ type Listener struct {
 	Proxy    app.Proxy
 	Logger   *zap.Logger
 
-	conns  chan net.Conn
-	closed chan struct{}
+	conns     chan net.Conn
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func NewListener(ln net.Listener, up app.Upstream, px app.Proxy, logger *zap.Logger) *Listener {
@@ -123,7 +125,7 @@ func NewListener(ln net.Listener, up app.Upstream, px app.Proxy, logger *zap.Log
 		Upstream: up,
 		Proxy:    px,
 		Logger:   logger,
-		conns:    make(chan net.Conn, 8),
+		conns:    make(chan net.Conn),
 		closed:   make(chan struct{}),
 	}
 	return l
@@ -139,13 +141,20 @@ func (l *Listener) Accept() (net.Conn, error) {
 }
 
 func (l *Listener) Close() error {
-	select {
-	case <-l.closed:
-		return nil
-	default:
+	var err error
+	l.closeOnce.Do(func() {
 		close(l.closed)
+		err = l.Listener.Close()
+	})
+	return err
+}
+
+func (l *Listener) handoff(c net.Conn, prefix []byte) {
+	select {
+	case l.conns <- rawconn.RewindConn(c, prefix):
+	case <-l.closed:
+		c.Close()
 	}
-	return nil
 }
 
 func (l *Listener) loop() {
@@ -170,7 +179,7 @@ func (l *Listener) loop() {
 						lg.Error(fmt.Sprintf("read prefix error: read tcp %v -> %v: read: %v", c.RemoteAddr(), c.LocalAddr(), err))
 					} else {
 						lg.Error(fmt.Sprintf("read prefix error, not io, rewind and let normal caddy deal with it: %v", err))
-						l.conns <- rawconn.RewindConn(c, b[:n+1])
+						l.handoff(c, b[:n+1])
 						return
 					}
 					c.Close()
@@ -181,24 +190,14 @@ func (l *Listener) loop() {
 				}
 				// mimic nginx
 				if b[n] == 0x0a && n < trojan.HeaderLen+1 {
-					select {
-					case <-l.closed:
-						c.Close()
-					default:
-						l.conns <- rawconn.RewindConn(c, b[:n+1])
-					}
+					l.handoff(c, b[:n+1])
 					return
 				}
 			}
 
 			// check the net.Conn
 			if ok := up.Validate(x.ByteSliceToString(b[:trojan.HeaderLen])); !ok {
-				select {
-				case <-l.closed:
-					c.Close()
-				default:
-					l.conns <- rawconn.RewindConn(c, b)
-				}
+				l.handoff(c, b)
 				return
 			}
 			defer c.Close()
